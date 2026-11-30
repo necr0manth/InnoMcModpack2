@@ -80,7 +80,7 @@
 	
 	# Only create backups when at least one player is online, or has been online since the last backup was made.
 	# Default: true
-	only_if_players_online: true
+	only_if_players_online: false
 	
 	# If set to true, no messages will be displayed in chat/status bar
 	# Default: false
