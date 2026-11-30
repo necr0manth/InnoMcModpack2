@@ -7,6 +7,8 @@
 /.ai_docs/
 /deployment/
 /requirements-build.txt
+/requirements-deploy.txt
+/AGENTS.md
 /tests/
 /CONTROLS.md
 /CONTROLS-INTERFACES.md

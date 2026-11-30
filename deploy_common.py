@@ -115,7 +115,7 @@ def is_protected(scope: Scope, path: str) -> bool:
     if path in MANIFEST_NAMES:
         return True
     if scope.name == "server":
-        return path == "automodpack" or path.startswith("automodpack/")
+        return path.split("/", 1)[0] in {"automodpack", "world", "world_nether", "world_the_end", "backups"}
     return (
         path == "automodpack" or path.startswith("automodpack/")
     )
