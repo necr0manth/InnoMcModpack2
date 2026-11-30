@@ -1,0 +1,100 @@
+name: Private Wings SFTP
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+    secrets:
+      SFTP_HOST:
+        required: true
+      SFTP_PORT:
+        required: true
+      SFTP_USERNAME:
+        required: true
+      SFTP_PASSWORD:
+        required: true
+      TS_CLIENT_ID:
+        required: true
+      TS_AUDIENCE:
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: innomc-modpack2-production
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    if: >-
+      github.repository == 'necr0manth/InnoMcModpack2' && github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') &&
+      contains(fromJSON('["verify", "smart", "full", "world-configs", "diagnostics"]'), inputs.mode)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/innomc-modpack2"
+          "$RUNNER_TEMP/innomc-modpack2/bin/python" -m pip install -r requirements-build.txt -r requirements-deploy.txt
+
+      - name: Build deployment payload
+        if: inputs.mode != 'diagnostics'
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE" = world-configs ]; then
+            "$RUNNER_TEMP/innomc-modpack2/bin/python" build_pack.py server
+          else
+            "$RUNNER_TEMP/innomc-modpack2/bin/python" build_pack.py
+          fi
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:innomc-modpack2-deploy
+          args: --accept-dns=false
+          version: '1.104.4'
+          sha256sum: 624ea093d47d62cf56f17b8332d74b8decda4a1faa610ebc60a1de334b2b3dc9
+          use-cache: false
+
+      - name: Require a private Tailscale route
+        env:
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+        run: |
+          python3 - <<'PY'
+          import ipaddress
+          import json
+          import os
+          import subprocess
+          import sys
+
+          try:
+              host = ipaddress.IPv4Address(os.environ["SFTP_HOST"])
+              route = subprocess.check_output(["ip", "-j", "route", "get", str(host)], stderr=subprocess.DEVNULL)
+              if not host.is_private or json.loads(route)[0].get("dev") != "tailscale0":
+                  raise ValueError
+          except (KeyError, IndexError, ValueError, subprocess.CalledProcessError):
+              sys.exit("A private SFTP route through tailscale0 is required.")
+          PY
+
+      - name: Use the pinned Wings SFTP connection
+        env:
+          MODE: ${{ inputs.mode }}
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_PORT: ${{ secrets.SFTP_PORT }}
+          SFTP_USER: ${{ secrets.SFTP_USERNAME }}
+          SFTP_PASS: ${{ secrets.SFTP_PASSWORD }}
+          SFTP_HOST_KEY: ${{ vars.SFTP_HOST_KEY }}
+          TARGET_DIR: ${{ vars.SFTP_TARGET_DIR }}
+        run: '"$RUNNER_TEMP/innomc-modpack2/bin/python" deploy_sftp.py "$MODE"'

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import errno
+import hashlib
 import logging
 import os
 import posixpath
@@ -96,36 +98,41 @@ def _upload(sftp, local: Path, remote: str, *, pipelined: bool = True) -> None:
         raise TimeoutError(f"SFTP write timed out: {remote}") from error
 
 
-def _replace_remote(sftp, temporary: str, remote: str) -> None:
+def _remote_signature(sftp, path: str):
     try:
-        sftp.rename(temporary, remote)
-        return
-    except OSError:
-        # Standard SFTP rename cannot replace an existing destination. Keep the
-        # old file until the new one is complete, and restore it on failure.
-        attributes = sftp.stat(remote)
-        if not stat.S_ISREG(attributes.st_mode):
-            raise OSError(f"Refusing to replace non-regular destination: {remote}")
-
-    backup = remote + ".bak-" + uuid.uuid4().hex
-    sftp.rename(remote, backup)
-    try:
-        # This fallback has a brief gap where the destination does not exist.
-        sftp.rename(temporary, remote)
-    except Exception:
-        try:
-            sftp.rename(backup, remote)
-        except Exception as restore_error:
-            raise RuntimeError(f"Replacement and rollback failed for {remote}; previous file kept at {backup}") from restore_error
-        raise
-    sftp.remove(backup)
+        attributes = sftp.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(attributes.st_mode):
+        raise OSError(f"Refusing to replace non-regular destination: {path}")
+    return attributes.st_size, attributes.st_mtime, attributes.st_mode
 
 
-def _upload_with_replace(sftp, local: Path, remote: str) -> None:
+def _remote_sha256(sftp, path: str, size: int) -> bytes:
+    digest = hashlib.sha256()
+    with sftp.open(path, "rb") as source:
+        if size > 16 * 1024:
+            source.prefetch(size, max_concurrent_requests=64)
+        while chunk := source.read(128 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _upload_with_replace(sftp, local: Path, remote: str, *, pipelined: bool = True) -> None:
+    previous = _remote_signature(sftp, remote)
     temporary = remote + ".tmp-" + uuid.uuid4().hex
     try:
-        _upload(sftp, local, temporary)
-        _replace_remote(sftp, temporary, remote)
+        if pipelined:
+            _upload(sftp, local, temporary)
+        else:
+            _upload(sftp, local, temporary, pipelined=False)
+        with local.open("rb") as source:
+            expected = hashlib.file_digest(source, "sha256").digest()
+        if _remote_sha256(sftp, temporary, local.stat().st_size) != expected:
+            raise OSError(f"SFTP readback SHA256 mismatch: {remote}")
+        if _remote_signature(sftp, remote) != previous:
+            raise OSError(f"Destination changed during upload: {remote}")
+        sftp.posix_rename(temporary, remote)
     except Exception:
         try:
             sftp.remove(temporary)
@@ -145,24 +152,10 @@ def _remove_if_present(sftp, remote: str) -> None:
 def _publish_manifest(sftp, target: str, scope: Scope, state: dict) -> None:
     final_path = remote_path(target, scope.manifest_name)
     logger.info("Publishing %s manifest %s", scope.name, final_path)
-    _ensure_remote_dir(sftp, posixpath.dirname(final_path))
-    temp_path = final_path + ".tmp-" + uuid.uuid4().hex
-    local_name = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix="deploy-manifest-", suffix=".json", delete=False) as local:
-            local_name = local.name
-            local.write(manifest_bytes(state))
-        _upload(sftp, Path(local_name), temp_path)
-        _replace_remote(sftp, temp_path, final_path)
-    except Exception:
-        try:
-            sftp.remove(temp_path)
-        except Exception:
-            pass
-        raise
-    finally:
-        if local_name:
-            os.unlink(local_name)
+    with tempfile.TemporaryDirectory(prefix="deploy-manifest-") as directory:
+        local = Path(directory) / scope.manifest_name
+        local.write_bytes(manifest_bytes(state))
+        _upload_with_replace(sftp, local, final_path)
 
 
 def deploy(sftp, target: str, full: bool = False, project_root: Path | str = ".", *, current: dict | None = None) -> None:
@@ -226,20 +219,140 @@ def connect_sftp(settings: DeploymentSettings, *, channel_timeout: int = 60, def
         raise
 
 
-def main() -> int:
+def verify(sftp, target: str, current: dict) -> None:
+    previous = {scope.name: read_previous(sftp, target, scope) for scope in SCOPES}
+    for scope, (uploads, deletes) in plan_deployment(current, previous, full=False).items():
+        logger.info("%s: %d managed files, %d uploads and %d stale deletions pending",
+                    scope, len(previous[scope]), len(uploads), len(deletes))
+
+
+def _overlay_defaults(current, desired) -> None:
+    from collections.abc import Mapping, MutableMapping
+
+    for key, value in desired.items():
+        if isinstance(value, Mapping) and key in current:
+            if not isinstance(current[key], MutableMapping):
+                raise ValueError("A world config section has an incompatible type")
+            _overlay_defaults(current[key], value)
+        else:
+            current[key] = value
+
+
+def update_world_configs(sftp, target: str, project_root: Path | str = ".") -> None:
+    import json
+
+    import tomlkit
+
+    source = Path(project_root) / "build/server/defaultconfigs"
+    files = sorted(path for path in source.rglob("*") if path.is_file())
+    if not files:
+        raise ValueError("Built defaultconfigs has no files")
+    destination = remote_path(target, "world/serverconfig")
+    with tempfile.TemporaryDirectory(prefix="world-configs-") as temporary:
+        uploads = []
+        for index, template in enumerate(files):
+            relative = template.relative_to(source).as_posix()
+            if template.is_symlink() or template.suffix not in {".toml", ".json"}:
+                raise ValueError(f"Unsupported world config {relative!r}")
+            final = remote_path(destination, relative)
+            desired = template.read_bytes()
+            try:
+                with sftp.open(final, "rb") as config:
+                    existing = config.read()
+            except FileNotFoundError:
+                existing = b""
+            else:
+                if template.suffix == ".toml":
+                    current = tomlkit.parse(existing.decode("utf-8"))
+                    _overlay_defaults(current, tomlkit.parse(desired.decode("utf-8")))
+                    desired = tomlkit.dumps(current).encode("utf-8")
+                else:
+                    current = json.loads(existing)
+                    overlay = json.loads(desired)
+                    if not isinstance(current, dict) or not isinstance(overlay, dict):
+                        raise ValueError(f"Expected JSON objects for {relative!r}")
+                    _overlay_defaults(current, overlay)
+                    desired = (json.dumps(current, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            if desired != existing:
+                staged = Path(temporary) / str(index)
+                staged.write_bytes(desired)
+                uploads.append((staged, final))
+
+        for staged, final in uploads:
+            _upload_with_replace(sftp, staged, final)
+            logger.info("Updated %s", final)
+
+
+def diagnostics(settings: DeploymentSettings) -> None:
+    import time
+
+    transport, sftp = connect_sftp(settings, channel_timeout=10)
+    try:
+        for scope in SCOPES:
+            state = read_previous(sftp, settings.target, scope)
+            logger.info("Read %d %s manifest entries", len(state), scope.name)
+    finally:
+        transport.close()
+
+    profiles = [("pipelined", False, True), ("serial", False, False), ("pipelined-default-channel", True, True)]
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="sftp-diagnostics-") as temporary:
+        local = Path(temporary) / "probe.bin"
+        local.write_bytes(os.urandom(2 * 1024 * 1024))
+        for label, defaults, pipelined in profiles:
+            probe_name = ".sftp-probe-" + uuid.uuid4().hex
+            probe = remote_path(settings.target, probe_name)
+            try:
+                transport, sftp = connect_sftp(settings, channel_timeout=10, defaults=defaults)
+                try:
+                    for attempt in (1, 2):
+                        started = time.monotonic()
+                        _upload_with_replace(sftp, local, probe, pipelined=pipelined)
+                        if _remote_sha256(sftp, probe, local.stat().st_size) != hashlib.sha256(local.read_bytes()).digest():
+                            raise OSError("Probe readback checksum mismatch")
+                        logger.info("%s attempt %d in %.2fs, SHA256 OK", label, attempt, time.monotonic() - started)
+                finally:
+                    transport.close()
+            except Exception as error:
+                logger.error("%s failed (%s)", label, type(error).__name__)
+                failures.append(label)
+            finally:
+                transport, cleanup = connect_sftp(settings, channel_timeout=10, defaults=True)
+                try:
+                    for name in cleanup.listdir(settings.target):
+                        if name == probe_name or name.startswith(probe_name + ".tmp-"):
+                            cleanup.remove(remote_path(settings.target, name))
+                finally:
+                    transport.close()
+    if failures:
+        raise RuntimeError("SFTP diagnostic profiles failed: " + ", ".join(failures))
+
+
+
+def main(mode: str | None = None) -> int:
     try:
         settings = read_settings(allow_root=True)
-        current = scan_builds()
+        if mode not in {"diagnostics", "world-configs"}:
+            current = scan_builds()
     except Exception as error:
         logger.error("Preflight failed: %s", error)
         return 1
 
     transport = None
     try:
-        transport, sftp = connect_sftp(settings)
-        logger.info("SFTP operation timeout: 60 seconds")
-        deploy(sftp, settings.target, settings.full, current=current)
-        sftp.close()
+        if mode == "diagnostics":
+            diagnostics(settings)
+        else:
+            transport, sftp = connect_sftp(settings)
+            logger.info("SFTP operation timeout: 60 seconds")
+            if mode == "verify":
+                verify(sftp, settings.target, current)
+            elif mode == "world-configs":
+                update_world_configs(sftp, settings.target)
+            else:
+                full = mode == "full" or (mode is None and settings.full)
+                deploy(sftp, settings.target, full, current=current)
+            sftp.close()
         logger.info("Deployment complete.")
         return 0
     except Exception as error:
@@ -251,4 +364,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=("verify", "smart", "full", "diagnostics", "world-configs"))
+    sys.exit(main(parser.parse_args().mode))

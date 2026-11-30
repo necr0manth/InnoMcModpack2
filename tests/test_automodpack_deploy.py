@@ -39,6 +39,7 @@ class MemoryFile:
     def __init__(self, sftp, path, mode):
         self.sftp, self.path, self.mode = sftp, path, mode
         self.buffer = bytearray()
+        self.offset = 0
 
     def __enter__(self):
         if "r" in self.mode:
@@ -51,8 +52,15 @@ class MemoryFile:
         if "w" in self.mode:
             self.sftp.files[self.path] = bytes(self.buffer)
 
-    def read(self):
-        return self.sftp.files[self.path]
+    def read(self, size=-1):
+        data = self.sftp.files[self.path][self.offset:]
+        if size >= 0:
+            data = data[:size]
+        self.offset += len(data)
+        return data
+
+    def prefetch(self, size, max_concurrent_requests):
+        pass
 
     def set_pipelined(self, value):
         self.sftp.operations.append(("pipelined", value))
@@ -78,7 +86,11 @@ class MemorySftp:
         return SimpleNamespace(
             st_mode=stat.S_IFDIR if path in self.dirs else stat.S_IFREG,
             st_size=len(self.files.get(path, b"")),
+            st_mtime=0,
         )
+
+    def lstat(self, path):
+        return self.stat(path)
 
     def mkdir(self, path):
         self.dirs.add(path)
@@ -90,11 +102,9 @@ class MemorySftp:
             raise FileNotFoundError(path)
         del self.files[path]
 
-    def rename(self, source, destination):
+    def posix_rename(self, source, destination):
         if source not in self.files:
             raise FileNotFoundError(source)
-        if destination in self.files:
-            raise OSError("destination exists")
         self.operations.append(("rename", source, destination))
         self.files[destination] = self.files.pop(source)
 
@@ -300,14 +310,14 @@ class SftpDeploymentTests(unittest.TestCase):
             local.write_bytes(b"new")
             sftp = MemorySftp()
             sftp.dirs.add("/file")
-            with patch.object(sftp, "rename", side_effect=OSError("failure")) as rename:
+            with patch.object(sftp, "posix_rename") as rename:
                 with self.assertRaisesRegex(OSError, "non-regular destination"):
                     deploy_sftp._upload_with_replace(sftp, local, "/file")
-                self.assertEqual(rename.call_count, 1)
+                rename.assert_not_called()
             self.assertIn("/file", sftp.dirs)
             self.assertFalse(sftp.files)
 
-    def test_standard_rename_handles_new_and_existing_files_and_manifests(self):
+    def test_posix_rename_handles_new_and_existing_files_and_manifests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             make_builds(root)
@@ -330,12 +340,12 @@ class SftpDeploymentTests(unittest.TestCase):
             # The next incremental deployment must also replace existing manifests.
             deploy_sftp.deploy(sftp, "/", project_root=root)
 
-    def test_standard_rename_failure_restores_old_payload_or_manifest(self):
+    def test_posix_rename_failure_preserves_old_payload_or_manifest(self):
         class FailingRenameSftp(MemorySftp):
-            def rename(self, source, destination):
+            def posix_rename(self, source, destination):
                 if ".tmp-" in source and destination == failing_path:
                     raise OSError("replacement failed")
-                super().rename(source, destination)
+                super().posix_rename(source, destination)
 
         with tempfile.TemporaryDirectory() as temp:
             local = Path(temp) / "new.cfg"
@@ -350,23 +360,17 @@ class SftpDeploymentTests(unittest.TestCase):
                             deploy_sftp._upload_with_replace(sftp, local, failing_path)
                     self.assertEqual(sftp.files, {failing_path: b"previous"})
 
-    def test_failed_rollback_preserves_backup_and_reports_its_path(self):
-        class BrokenRenameSftp(MemorySftp):
-            def rename(self, source, destination):
-                if ".tmp-" in source or ".bak-" in source:
-                    raise OSError("rename failed")
-                super().rename(source, destination)
-
+    def test_temporary_readback_checks_sha256_before_rename(self):
         with tempfile.TemporaryDirectory() as temp:
             local = Path(temp) / "new.cfg"
             local.write_bytes(b"new")
-            sftp = BrokenRenameSftp({"/old.cfg": b"previous"})
-            with self.assertRaisesRegex(RuntimeError, "previous file kept at /old.cfg.bak-"):
-                deploy_sftp._upload_with_replace(sftp, local, "/old.cfg")
-            self.assertEqual(len(sftp.files), 1)
-            backup = next(iter(sftp.files))
-            self.assertTrue(backup.startswith("/old.cfg.bak-"))
-            self.assertEqual(sftp.files[backup], b"previous")
+            sftp = MemorySftp({"/old.cfg": b"previous"})
+            with patch.object(deploy_sftp, "_remote_sha256", return_value=b"invalid hash"), \
+                    patch.object(sftp, "posix_rename") as rename:
+                with self.assertRaisesRegex(OSError, "SHA256 mismatch"):
+                    deploy_sftp._upload_with_replace(sftp, local, "/old.cfg")
+                rename.assert_not_called()
+            self.assertEqual(sftp.files, {"/old.cfg": b"previous"})
 
     def test_entrypoint_deploys_to_root_with_empty_unset_or_explicit_target(self):
         env = {"SFTP_HOST": "host", "SFTP_USER": "user", "SFTP_PASS": "secret", "SFTP_HOST_KEY": HOST_KEY}
@@ -419,7 +423,7 @@ class SftpDeploymentTests(unittest.TestCase):
         self.assertIn("Could not read server manifest /deploy_server_manifest.json", logs.output[0])
         sftp.open.assert_called_once_with("/deploy_server_manifest.json", "rb")
         sftp.remove.assert_not_called()
-        sftp.rename.assert_not_called()
+        sftp.posix_rename.assert_not_called()
         paramiko.Transport.return_value.close.assert_called_once()
 
     def test_scopes_migrate_server_manifest_and_protect_manual_runtime(self):

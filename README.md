@@ -46,18 +46,28 @@ Default Options читает `config/defaultoptions/keybindings.txt` на кли
 
 ## Администратору
 
-**Build Modpack** публикует артефакты `client-pack` и `server-pack`. При отправке тега `v*` workflow прикладывает `client-pack.zip` и `server-pack.zip` к GitHub Release.
+**Build Modpack** публикует `client-pack` и `server-pack`. Тег `v*` добавляет их ZIP-архивы в GitHub Release.
 
-**Deploy via SFTP** и **Deploy via rsync over SSH** запускаются вручную. Оба выкладывают сервер в `SFTP_TARGET_DIR`, а файлы для игроков — в `SFTP_TARGET_DIR/automodpack/host-modpack/main`. `smart` отправляет новые и изменившиеся файлы по манифестам. `full` ставит в очередь все управляемые файлы. Оба режима удаляют устаревшие файлы, известные предыдущему манифесту. Для rsync нужны SSH shell и rsync на сервере, для SFTP достаточно доступа к файловой системе.
+Деплой работает через Wings SFTP в Tailscale на `main` и `develop`. `verify` читает манифесты и показывает план. `smart` выкладывает изменения, `full` отправляет все управляемые файлы. Оба режима проверяют SHA256 перед атомарной заменой и удаляют устаревшие файлы по предыдущим манифестам. Серверные файлы попадают в `SFTP_TARGET_DIR`, клиентские — в `SFTP_TARGET_DIR/automodpack/host-modpack/main`.
 
-Перед первым запуском задайте в Actions переменную `SFTP_TARGET_DIR` и секреты `SFTP_HOST`, `SFTP_USERNAME`, `SFTP_PASSWORD`, при необходимости `SFTP_PORT` (по умолчанию 22). В переменной `SFTP_HOST_KEY` укажите проверенный публичный ключ SFTP-узла в формате `ssh-ed25519 AAAA…`. Указывайте цель явно. При пустом значении SFTP использует видимый `/`, а rsync завершится ошибкой.
+| Команда из корня репозитория | Назначение |
+| --- | --- |
+| `gh workflow run deploy_sftp.yml --ref main -f deploy_type=verify` | Проверить подключение и план без записи |
+| `gh workflow run deploy_sftp.yml --ref main -f deploy_type=smart` | Применить изменения; `full` переотправляет сборку |
+| `gh workflow run sftp_diagnostics.yml --ref main` | Проверить чтение манифестов и передачу на временных файлах |
+| `gh workflow run update_configs.yml --ref main` | Слить значения из `defaultconfigs` с существующими настройками мира |
+| `gh run watch --exit-status` | Дождаться результата запуска |
 
-Вручную подготовьте сервер Minecraft **1.21.1** с NeoForge **21.1.256** и Java **21**. Скопируйте [шаблон AutoModpack](deployment/automodpack-server.conf.example) в `SFTP_TARGET_DIR/automodpack/server.conf`. Деплой управляет файлами раздаваемой сборки и оставляет этот конфиг и остальные служебные данные AutoModpack администратору. В режиме `HOLEPUNCH` пустой `advertised-endpoint-host` и порт `-1` используют параметры Minecraft-соединения. `mods.innomc.ru` — SRV-имя для входа в игру. В шаблоне `validate-secrets: false`, поэтому пакет может скачать любой, кто знает его endpoint.
+Команды поддерживают `--ref develop`. `deploy_rsync.yml` сохранён как второй ручной вход в тот же SFTP-деплой.
 
-После выкладки выполните `/automodpack generate` или перезапустите сервер. После ручного изменения `server.conf` выполните `/automodpack config reload`. Если менялись сетевые параметры, выполните ещё `/automodpack host restart`.
+- Actions secrets `SFTP_HOST`, `SFTP_PORT`, `SFTP_USERNAME`, `SFTP_PASSWORD` задают приватный адрес, порт и учётные данные Wings.
+- Actions variable `SFTP_HOST_KEY` содержит проверенный публичный ключ Wings в формате `ssh-ed25519 AAAA…`. `SFTP_TARGET_DIR` задаёт каталог, по умолчанию `/` видимого SFTP-дерева.
+- `TS_DEPLOY_MAIN_CLIENT_ID`, `TS_DEPLOY_MAIN_AUDIENCE`, `TS_DEPLOY_DEVELOP_CLIENT_ID`, `TS_DEPLOY_DEVELOP_AUDIENCE` — значения двух Tailscale OIDC-идентификаций. Для каждой используется точный GitHub subject своей ветки и `auth_keys` Write только для `tag:innomc-modpack2-deploy`.
 
-`config/`, `defaultconfigs/` и `kubejs/` синхронизируются с опубликованной версией. JAR помечены `editable`. Локальное изменение или удаление такого JAR сохраняется до публикации новой версии этого файла. Обновлённые JAR применяются после перезапуска игры.
+Tailscale OIDC issuer — `https://token.actions.githubusercontent.com`. Для каждой ветки используйте immutable subject `repo:necr0manth@100145032/InnoMcModpack2@1316339251:ref:refs/heads/<branch>` и отдельный точный claim `job_workflow_ref` со значением `necr0manth/InnoMcModpack2/.github/workflows/private_sftp.yml@refs/heads/<branch>`. Подставьте `main` или `develop`.
 
-**Update World Configs** предназначен для отдельного обновления `world/serverconfig`. Пока проверяйте путь и переносите нужные значения вручную. Workflow передаёт каталог `defaultconfigs/` целиком, а `defaultconfigs/create-server.toml` содержит только один ключ.
+Сервер использует Minecraft **1.21.1**, NeoForge **21.1.256** и Java **21**. [Пример AutoModpack](deployment/automodpack-server.conf.example) хранится рядом с проектом. Рабочий `automodpack/server.conf` и служебные файлы AutoModpack обслуживает администратор. В режиме `HOLEPUNCH` пустой `advertised-endpoint-host` и порт `-1` используют параметры Minecraft-соединения. `mods.innomc.ru` — SRV-имя для входа. При `validate-secrets: false` пакет доступен по его endpoint.
 
-**SFTP diagnostics** измеряет передачу на временных файлах и читает текущие манифесты. Рабочие файлы сборки этим workflow не выкладываются.
+После выкладки выполните `/automodpack generate` или перезапустите сервер. Для ручных изменений `server.conf` используйте `/automodpack config reload`. После изменения сетевых параметров используйте `/automodpack host restart`.
+
+`config/`, `defaultconfigs/` и `kubejs/` синхронизируются с опубликованной версией. Помеченные `editable` JAR сохраняют локальные изменения клиента до публикации новой версии файла. Обновлённые JAR применяются после перезапуска игры.
