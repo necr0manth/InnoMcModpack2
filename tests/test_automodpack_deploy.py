@@ -372,6 +372,54 @@ class SftpDeploymentTests(unittest.TestCase):
                 rename.assert_not_called()
             self.assertEqual(sftp.files, {"/old.cfg": b"previous"})
 
+    def test_world_config_merge_keeps_unmanaged_values_when_destination_is_stable(self):
+        remote = "/world/serverconfig/settings.json"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            template = root / "build/server/defaultconfigs/settings.json"
+            template.parent.mkdir(parents=True)
+            template.write_bytes(b'{"managed":true}')
+            sftp = MemorySftp({remote: b'{"managed":false,"unrelated":7}'})
+
+            deploy_sftp.update_world_configs(sftp, "/", project_root=root)
+
+            self.assertEqual(json.loads(sftp.files[remote]), {"managed": True, "unrelated": 7})
+
+    def test_world_config_change_after_planning_is_not_overwritten(self):
+        remote = "/world/serverconfig/settings.json"
+        initial = b'{"managed":false,"unrelated":7}'
+        concurrent = b'{"managed":false,"unrelated":9}'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            template = root / "build/server/defaultconfigs/settings.json"
+            template.parent.mkdir(parents=True)
+            template.write_bytes(b'{"managed":true}')
+
+            for original in (initial, None):
+                for phase in ("before", "during"):
+                    with self.subTest(existed=original is not None, phase=phase):
+                        sftp = MemorySftp({remote: original} if original is not None else {})
+                        upload = deploy_sftp._upload
+                        publish = deploy_sftp._upload_with_replace
+
+                        def change_before_publish(sftp, local, destination, **kwargs):
+                            sftp.files[remote] = concurrent
+                            return publish(sftp, local, destination, **kwargs)
+
+                        def change_during_upload(sftp, local, destination, **kwargs):
+                            upload(sftp, local, destination, **kwargs)
+                            sftp.files[remote] = concurrent
+
+                        name, replacement = (
+                            ("_upload_with_replace", change_before_publish) if phase == "before"
+                            else ("_upload", change_during_upload)
+                        )
+                        with patch.object(deploy_sftp, name, side_effect=replacement):
+                            with self.assertRaisesRegex(OSError, "Destination (changed|appeared)"):
+                                deploy_sftp.update_world_configs(sftp, "/", project_root=root)
+                        self.assertEqual(sftp.files, {remote: concurrent})
+                        self.assertFalse(any(operation[0] == "rename" for operation in sftp.operations))
+
     def test_entrypoint_deploys_to_root_with_empty_unset_or_explicit_target(self):
         env = {"SFTP_HOST": "host", "SFTP_USER": "user", "SFTP_PASS": "secret", "SFTP_HOST_KEY": HOST_KEY}
         with tempfile.TemporaryDirectory() as temp:

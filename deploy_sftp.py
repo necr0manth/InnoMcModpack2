@@ -118,8 +118,18 @@ def _remote_sha256(sftp, path: str, size: int) -> bytes:
     return digest.digest()
 
 
-def _upload_with_replace(sftp, local: Path, remote: str, *, pipelined: bool = True) -> None:
+def _upload_with_replace(
+    sftp, local: Path, remote: str, *, pipelined: bool = True,
+    planned_digest: bytes | None = None, planned_absent: bool = False,
+) -> None:
     previous = _remote_signature(sftp, remote)
+    if planned_absent and previous is not None:
+        raise OSError(f"Destination appeared after planning: {remote}")
+    if planned_digest is not None and (
+        previous is None or _remote_sha256(sftp, remote, previous[0]) != planned_digest
+    ):
+        raise OSError(f"Destination changed after planning: {remote}")
+
     temporary = remote + ".tmp-" + uuid.uuid4().hex
     try:
         if pipelined:
@@ -130,7 +140,9 @@ def _upload_with_replace(sftp, local: Path, remote: str, *, pipelined: bool = Tr
             expected = hashlib.file_digest(source, "sha256").digest()
         if _remote_sha256(sftp, temporary, local.stat().st_size) != expected:
             raise OSError(f"SFTP readback SHA256 mismatch: {remote}")
-        if _remote_signature(sftp, remote) != previous:
+        if _remote_signature(sftp, remote) != previous or (
+            planned_digest is not None and _remote_sha256(sftp, remote, previous[0]) != planned_digest
+        ):
             raise OSError(f"Destination changed during upload: {remote}")
         sftp.posix_rename(temporary, remote)
     except Exception:
@@ -256,12 +268,14 @@ def update_world_configs(sftp, target: str, project_root: Path | str = ".") -> N
                 raise ValueError(f"Unsupported world config {relative!r}")
             final = remote_path(destination, relative)
             desired = template.read_bytes()
+            planned_digest = None
             try:
                 with sftp.open(final, "rb") as config:
                     existing = config.read()
             except FileNotFoundError:
                 existing = b""
             else:
+                planned_digest = hashlib.sha256(existing).digest()
                 if template.suffix == ".toml":
                     current = tomlkit.parse(existing.decode("utf-8"))
                     _overlay_defaults(current, tomlkit.parse(desired.decode("utf-8")))
@@ -276,10 +290,12 @@ def update_world_configs(sftp, target: str, project_root: Path | str = ".") -> N
             if desired != existing:
                 staged = Path(temporary) / str(index)
                 staged.write_bytes(desired)
-                uploads.append((staged, final))
+                uploads.append((staged, final, planned_digest))
 
-        for staged, final in uploads:
-            _upload_with_replace(sftp, staged, final)
+        for staged, final, planned_digest in uploads:
+            _upload_with_replace(
+                sftp, staged, final, planned_digest=planned_digest, planned_absent=planned_digest is None,
+            )
             logger.info("Updated %s", final)
 
 
